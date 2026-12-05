@@ -670,6 +670,31 @@ pub enum Action {
 }
 \end{lstlisting}
 
+The \texttt{events} a \texttt{RoundResult} carries are:
+
+\begin{lstlisting}
+#[non_exhaustive]
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Event {
+    Fired { by: ShipId, target: ShipId },
+    Hit { target: ShipId, hull_left: u32 },
+    Missed { target: ShipId },
+    StruckRock { ship: ShipId },
+    /// `None`: sunk on a rock, so nobody inherits its Clues.
+    Sunk { ship: ShipId, by: Option<ShipId> },
+    Inherited { from: ShipId, clues: BTreeSet<Clue> },
+    Moored { island: IslandId },
+    Repaired { island: IslandId, hull: u32 },
+    Visitors { island: IslandId, visits: BTreeMap<ShipId, Vec<Round>> },
+    Answered { island: IslandId, answer: IslandResponse },
+    AllianceFormed { proposer: ShipId, accepter: ShipId },
+    /// Only from `BreakAlliance`: an alliance that ends because a Ship sank is not
+    /// announced, or everybody would learn of that sinking.
+    AllianceBroken { by: ShipId, with: ShipId },
+    Declared { ship: ShipId, cell: Cell },
+}
+\end{lstlisting}
+
 \subsection{The order of business}
 
 In Simultaneous mode, each round follows six steps carried out by the \admiralty{}:
@@ -1137,20 +1162,11 @@ be established afterwards.
 This section lists the choices the \WG{} must make for the game's rules and messages:
 
 \begin{enumerate}
-    \item \textbf{Conflicts:} (\fullref{proto:conflicts}).
-      Decide the order of conflicts resolution and the outcome of each one.
-    \item \textbf{The \texttt{Event} enum:} Decide which occurrences deserve an event,
-      which information each one carries, and how are delivered. In particular, settle
-      them for bombardment outcomes, striking a rock and sinking, together with the
-      information revealed to the affected, the acting \ship{}, and observers. Decide
-      which events follow line of sight and which, are delivered as exceptions to it.
     \item \textbf{\texttt{ShipView} and \texttt{SpectatorView}:} Decide their representation,
       the relationship between them, and the filtering rules that govern each view.
     \item \textbf{The \island{} trait:} Decide which operations the trait exposes, how an island
       reports its clue availability and waiting time, and how the possible \texttt{AskClue}
       responses are represented.
-    \item \textbf{Deadline behaviour:} Decide how to resolve a submission that arrives at the
-      same instant its deadline expires.
     \item \textbf{Channel capacity:} Decide the capacities and the \admiralty's response when a
       \ship's inbound channel is full.
 \end{enumerate}
@@ -1176,5 +1192,26 @@ The choices of the \WG{} that do not have a section of their own.
 Every component uses the channels of \texttt{crossbeam-channel}
 (\url{https://docs.rs/crossbeam-channel/}) and is written with threads. No asynchronous runtime
 is used.
+
+\subsection{Conflict order}
+\label{proto:conflictorder}
+
+Before sending the \texttt{Welcome} message to the \ships a single deterministic permutation on the \texttt{ShipId} is made to select the order of conflicts.
+
+After every round the permutation is cycled. eg. (not real functions)
+\begin{lstlisting}
+permutate(); // [3, 5, 0, 2, 1, 4]
+advance_round(); // [5, 0, 2, 1, 4, 3]
+advance_round(); // [0, 2, 1, 4, 3, 5]
+\end{lstlisting}
+
+Immediately after a correct \treasure declaration every \texttt{Action} processing stops and the game ends, declaring the winner.
+
+\subsection{Deadlines}
+\label{proto:deadlines}
+
+When a submission arrives the same instant it expires it is still valid and processed.
+
+If it arrives immediately after it is discarded.
 
 \end{document}
