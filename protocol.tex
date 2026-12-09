@@ -1142,22 +1142,49 @@ A submission the \chart{} refuses is answered:
 AdmiraltyToShip::Rejected { round: Round, reason: Rejection }
 \end{lstlisting}
 
-\texttt{Rejection} is an enumeration. The \WG must complete it:
+\texttt{Rejection} is an enumeration. Here is the contractor implementation:
 
+\noindent
+\begin{minipage}{\linewidth}
 \begin{lstlisting}
-#[non_exhaustive]
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rejection {
-    WrongRound { open: Round }, StaleToken,
-    NotANeighbour, OutsideArchipelago, CellIsLand,
-    CellOccupied { by: ShipId }, AgainstTheWind,
-    NotAdjacentToIsland, NoBerth, IslandRefused, NotMoored,
-    OutOfRange, NotVisible,
-    NoSuchShip, AlreadyAllied, NoSuchProposal, NotAllied,
+    NotANeighbour,
+    OutsideArchipelago,
+    CellIsLand,
+    CellOccupied,
+    AgainstTheWind,
+    NotMoored,
+    OutOfRange,
+    NotVisible,
+    AlreadyAllied {
+        with: ShipId,
+    },
+    NotAllied,
     TargetHasSunk,
-    TooMuchMail,
+    NoBerth,
+    NoSuchProposal,
+    IslandRefused,
+    MailRefused,
+    RoundError,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MailRefused {
+    TooMuchCharacters,
+    TooMuchClues,
+    TooMuchMessages,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoundError {
+    WrongRound {
+        open: Round,
+    },
+    StaleToken,
 }
 \end{lstlisting}
+\end{minipage}
 
 \texttt{IslandRefused} only covers an \island{} refusing a \ship{} a berth when it plays
 \texttt{Moor}.
@@ -1415,4 +1442,50 @@ pub trait Island {
 }
 \end{lstlisting}
 
+\subsection{ShipView \& SpectatorView}
+\label{proto:views}
+
+This subsection will describe part of view's contractor material.
+
+At the start of each round every ship receives a \texttt{ShipView} that should contain whatever a ship needs to compute its round and to take decisions.
+In the upcoming code, \texttt{ShipInfo} stands for \texttt{dyn KeyedSource<Key = ShipId, Value = Option<T>>} and is used to store the ships' positions both in \texttt{ShipView} and \texttt{SpectatorView}, and also in \texttt{SpectatorView} to store the ships' views.
+\texttt{KeyedSource} won't be covered here since there is a documentation for it in views' common code directory, but essentially is a trait that enables to abstract on the structure implementation in which data are stored ensuring that every team can use their preferred deterministic data structure.
+It lets you index by \texttt{ShipId} and \texttt{IslandId} and it can be used in different part of the project to store structured data about ships or islands.
+Chart, ships and cartographer are just some examples of where it could become useful.
+
+\noindent
+\begin{minipage}{\linewidth}
+\begin{lstlisting}
+#[derive(Debug)]
+pub struct SpectatorView {
+    pub ship_position: Box<ShipInfo<Cell>>,
+    pub ship_views: Box<ShipInfo<ShipView>>,
+    pub events: Vec<Report>,
+}
+
+#[derive(Debug)]
+pub struct ShipView {
+    pub ship_position: Box<ShipInfo<Cell>>,
+    /// Updated operational state of the ship after the round.
+    pub ship_status: ShipStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShipStatus {
+    /// An afloat ship sending actions is considered.
+    Afloat {
+        position: Cell,
+        hull: u32,
+        moored: bool,
+        ally: Option<ShipId>,
+        owned_clues: BTreeSet<Clue>,
+    },
+    /// A sunk ship sending actions is not considered.
+    Sunk {
+        sunk_round: Round,
+        full_strength_clues_at_sinking: usize,
+    },
+}
+\end{lstlisting}
+\end{minipage}
 \end{document}
