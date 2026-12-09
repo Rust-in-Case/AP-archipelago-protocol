@@ -1211,17 +1211,66 @@ A misbehaving \ship{} may be silenced, a bad behaviour of it must never stop the
 \section{Logging}
 \label{proto:logging}
 
-Every component logs the messages it sends and receives, through \texttt{log} or \texttt{tracing}
-(\url{https://docs.rs/log/latest/log/}, \url{https://docs.rs/tracing/latest/tracing/}). The \WG{}
-standardises the format and the event targets, so that logs from different groups can be read
-side by side.
+Logs help diagnose a run. Components write structured JSON events so their fields can be searched.
 
-The \admiralty{} also records the seed, the parameters, the turn mode, and every accepted
-submission with its round number. This record plus the seed reproduces the game exactly (see the
-\MD{} on determinism), making it replayable and disagreements settleable.
+\subsection{Levels}
 
-Relayed messages are logged too: their contents may be lies, but their existence and timing can
-be established afterwards.
+All components use the same meaning for each level:
+
+\begin{center}
+\begin{tabular}{|l|p{0.78\textwidth}|}
+ \hline
+ \textbf{Level} & \textbf{Use} \\
+ \hline\hline
+ \texttt{ERROR} & A fault in the component emitting the event. Correct execution should not
+ produce it. \\
+ \hline
+ \texttt{WARN} & A rejection, missed deadline, disconnection, or other problem that does not stop
+ the game. \\
+ \hline
+ \texttt{INFO} & Game events: rounds opening or closing, sinkings, alliances, declarations, and
+ the end of the game. \\
+ \hline
+ \texttt{DEBUG} & Protocol messages sent or received, and letters relayed by the \admiralty. \\
+ \hline
+ \texttt{TRACE} & Internal component details. \\
+ \hline
+\end{tabular}
+\end{center}
+
+\subsection{Event fields and targets}
+
+Each event names its source: \texttt{admiralty}, \texttt{chart}, \texttt{cartographer}, or
+\texttt{ship::<id>} for ship identifiers 0 through 5. The optional \texttt{ship} field identifies
+the \ship{} involved.
+
+Events include these fields when relevant:
+
+\begin{itemize}
+    \item \texttt{round}, \texttt{ship}, and \texttt{dir} (\texttt{send} or \texttt{recv}) identify
+    the round, ship, and message direction;
+    \item \texttt{kind} and \texttt{msg} give the message type and its contents;
+    \item \texttt{action}, \texttt{other\_ship}, \texttt{cell\_q}, \texttt{cell\_r},
+    \texttt{rejection}, \texttt{reason}, \texttt{island}, and \texttt{response} give searchable
+    details.
+\end{itemize}
+
+Fields that do not apply are omitted. A relayed letter records \texttt{from}, \texttt{to}, and
+\texttt{text}. Logs can contain private game information. The generation seed and turn mode must
+never be logged.
+
+\subsection{Round and game summaries}
+
+Events are grouped by round, including each \ship{}'s events. When a round closes, the
+\admiralty{} writes one wide event with the counts \texttt{accepted}, \texttt{rejected},
+\texttt{missed}, and \texttt{sunk}. This puts the round's activity in one record. At the end of
+the game, it writes a summary with the number of rounds and the same totals for the whole game.
+
+\subsection{Game record}
+
+Separately, the \admiralty{} provides a game record containing the generation seed, parameters,
+turn mode, and accepted submissions with their round numbers. It is used to replay the game (see
+the \MD{} on determinism) and must be available regardless of whether logging is enabled.
 
 \newpage
 \section{What the \WG{} must settle}
