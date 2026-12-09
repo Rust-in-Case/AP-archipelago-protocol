@@ -1235,8 +1235,7 @@ This section lists the choices the \WG{} must make for the game's rules and mess
       two causes --- parameters refused outright, and rejection sampling that ran out of attempts
       --- and a harness that cannot tell them apart cannot say whether to fix the parameters or
       try another seed.
-    \item \textbf{Channel capacity}, and what the \admiralty{} does when a \ship's inbound channel
-      is full.
+    \item \textbf{Channel capacity}.
 \end{enumerate}
 
 The best way to find holes in a protocol is trying to abuse it.
@@ -1285,6 +1284,10 @@ If it arrives immediately after it is discarded.
 Before every round the \admiralty{} drains each \ship's receiving channel, so a late submission is
 discarded and never read in the next round.
 
+\subsection{Channel capacity}
+\label{proto:channelcapacity}
+
+When a message is sent to a channel that is already full, it is discarded.
 \subsection{Islands}
 \label{proto:islands}
 
