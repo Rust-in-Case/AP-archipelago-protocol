@@ -628,6 +628,8 @@ AdmiraltyToShip::RoundResult {
     round: Round,
     events: Vec<Event>,
     inbox: Vec<Delivered>,
+    /// Why this round's submission was refused (the Ship plays "Hold" by default if the action was rejected)
+    rejected: Option<Rejection>,
 }
 
 /// Admiralty -> Ship. The last message a Ship ever receives.
@@ -1137,10 +1139,6 @@ The \cartographer{} is optional. The game works perfectly well without one.
 \subsection{Rejections}
 
 A submission the \chart{} refuses is answered:
-
-\begin{lstlisting}
-AdmiraltyToShip::Rejected { round: Round, reason: Rejection }
-\end{lstlisting}
 
 \texttt{Rejection} is an enumeration. Here is the contractor implementation:
 
