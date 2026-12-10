@@ -163,11 +163,6 @@ The split is deliberate and is a design requirement. The complete state of the g
 exists only in \texttt{AdmiraltyToCartographer}. Because a \ship{} cannot receive a value of that
 type.
 
-\textbf{Every enumeration in this document must be \texttt{\#[non\_exhaustive]}}, without
-exception. This protocol will change repeatedly during
-the semester, and that attribute forces every dependent crate to handle the messages it does not
-recognise instead of failing to compile --- or worse, compiling and being wrong.
-
 \newpage
 \section{Geometry}
 \label{proto:geometry}
@@ -334,6 +329,9 @@ pub struct Params {
 \end{lstlisting}
 
 The number of \ships{} (always six) and the rock damage (half of \texttt{hull\_strength}, rounded up) are derived, not configured. Being \texttt{\#[non\_exhaustive]}, \texttt{Params} cannot be built with a literal outside the crate, so we must export a \texttt{Default} and a builder or \texttt{with\_} methods (otherwise nobody can call \texttt{generate}).
+
+\texttt{archipelago\_radius} must not exceed \texttt{i32::MAX / 2}, a consequence of the \texttt{i32}
+coordinates of \texttt{Cell}: \texttt{generate} rejects a larger value with \texttt{GenError}.
 
 \newpage
 \section{Line of sight}
@@ -528,6 +526,14 @@ pub enum Axis { Q, R, S }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub enum Bound { AtLeast(i32), AtMost(i32) }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeakenError {
+    CoordinateOverflow,
+    OutsideMap,
+    TimesTooLow,
+    SameCoordinates,
+}
+
 impl Clue {
     pub fn holds(self, cell: Cell) -> bool {
         match self {
@@ -547,6 +553,10 @@ impl Clue {
             Clue::Nearer { a, b } => cell.distance(a) < cell.distance(b),
         }
     }
+
+    pub fn weaken(self, map_radius: u32, times: u32) -> Result<Clue, WeakenError>;
+
+    pub fn is_weaker_than(self, other: Clue) -> Result<bool, String>;
 }
 \end{lstlisting}
 
@@ -556,6 +566,12 @@ The \texttt{Clue} enum provides \texttt{Within} and \texttt{Beyond} to bound a d
 Recursion is disallowed as it would add unnecessary allocation and evaluation overhead: there is no \texttt{Not(Box<Clue>)} because negation is already intrinsic to the flat variants (\texttt{Beyond} complements \texttt{Within}, and \texttt{Bound} is bidirectional).
 
 \textbf{\texttt{holds} requires only the cell:} it is a pure, total, and panic-free function comparing only integers without consulting the map (a \texttt{\&Map} parameter will be added by the \WG{} only if a topology-dependent variant like ``not adjacent to land'' is ever introduced).
+
+\textbf{\texttt{weaken} relaxes a \clue{} while preserving its variant:} intended mainly for \islands{}, it loosens the constraint using a map radius and scaling parameter, returning a \texttt{WeakenError} enum so the caller can adjust its parameters on failure.
+
+\textbf{\texttt{is\_weaker\_than} checks whether a \clue{} is strictly weaker than another:} intended for \ships{} tracking whether a new \clue{} from an \island{} is less informative than a previous one. It tests clues that that share the same variant and base, returning an error if they are incomparable.
+
+Both \texttt{weaken} and \texttt{is\_weaker\_than} are implemented by the clues contractors, for implementation details, refer to the \texttt{clues} crate.
 
 \textbf{\texttt{Nearer} names cells, not \islands{}:} \islands{} sit on cells that everybody knows, so \texttt{Cell} is strictly more general and saves a lookup.
 An \island{} can still announce the \clue{} as ``closer to the northern \island{} than to the southern one'', as that is mere presentation and the \island{}'s own business.
@@ -582,6 +598,9 @@ Moreover, strict conjunction (\texttt{all}) is just a baseline, as a single fals
 \section{Rounds}
 \label{proto:rounds}
 
+The amount of rounds that could be played is given by the \texttt{round\_cap} inside \texttt{Params}.
+The first played round is 1, and the last played round will be \texttt{round\_cap}, unless the game ends prematurely for any reason.
+
 \subsection{The exchange}
 
 Each round is one exchange with each \ship{} still afloat:
@@ -607,7 +626,6 @@ ShipToAdmiralty::Submit {
 /// Admiralty -> Ship, after the round is resolved.
 AdmiraltyToShip::RoundResult {
     round: Round,
-    view: ShipView,
     events: Vec<Event>,
     inbox: Vec<Delivered>,
 }
@@ -884,10 +902,12 @@ pub trait Chart: Sized {
         -> Result<Self::ValidatedAction, Rejection>;
 
     /// Apply an already validated action. Cannot fail.
-    fn apply(&mut self, action: Self::ValidatedAction) -> Vec<Report>;
+    fn apply(&mut self, action: Self::ValidatedAction);
 
     /// End of round: the round number advances and the Islands take their turn.
     fn advance_round(&mut self) -> Vec<Report>;
+
+    fn learn(&mut self, to: ShipId, clues: &[Clue]);
 
     /// What a Ship is permitted to see.
     fn view_for(&self, ship: ShipId) -> Option<ShipView>;
@@ -896,6 +916,8 @@ pub trait Chart: Sized {
     fn spectator_view(&self) -> SpectatorView;
 
     fn outcome(&self) -> Option<Outcome>;
+
+    fn is_sunken(&self, ship: ShipId) -> bool;
 
     fn params(&self) -> Params;
     fn map(&self) -> &impl Map;
@@ -926,12 +948,21 @@ cell filled, its target sunk). Legality is judged at application time, so \textt
 \begin{itemize}
     \item \texttt{validate} never mutates and may be called speculatively: a rejected action leaves
       the state untouched;
-    \item the \texttt{Event}s returned by \texttt{apply} are the only record of what happened;
+    \item the \texttt{Event}s returned by \texttt{advance\_round} are the only record of what happened;
     \item \texttt{advance\_round}, in this fixed order: increments the round (the wind changes),
       gives every \island{} its turn in ascending identifier order (a moored \ship{} has waited one
       round more), then checks whether the game has ended (correct declaration, round cap, or no
-      \ship{} afloat). Order and traversal are fixed because both affect the outcome and must be
-      identical in every implementation;
+      \ship{} afloat). If a \ship{} leaves an \island{} before completing its wait, its waiting
+      progress is reset; mooring there again starts a new wait. Order and traversal are fixed because
+      both affect the outcome and must be identical in every implementation;
+    \item in its turn, an \island{} offers its services to every \ship{} moored there, in ascending
+      identifier order. Services such as repairs are automatic: a \ship{} needs nothing beyond
+      mooring to receive them. The \chart{} caps a repair at \texttt{hull\_strength}, drops the
+      history entries it has no record of, and reports \texttt{Repaired} and \texttt{Visitors} only
+      to that \ship{};
+    \item once an \island{} communicates a waiting cost and the \ship{} accepts it, that cost
+      remains fixed for the ongoing wait. An \island{} may still assign different waiting costs to
+      different \ships{} and change its pricing strategy over time, but only for future requests;
     \item \texttt{view\_for} is pure and may be called at will;
     \item there is no sinking step: a \ship{} sinks inside the \texttt{apply} that empties its
       hull, never at the end of a round (see the \MD).
@@ -963,6 +994,16 @@ pub struct Delivered {
     pub clues: Vec<Clue>,
     pub text: String,
     pub from: ShipId,
+}
+
+/// Used by the Admiralty to report inter-Ship communications
+/// to the Cartographer for observation and logging.
+pub struct Relayed {
+    pub round: Round,
+    pub from: ShipId,
+    pub to: ShipId,
+    pub clues: Vec<Clue>,
+    pub text: String,
 }
 \end{lstlisting}
 
@@ -1046,6 +1087,7 @@ AdmiraltyToCartographer::State {
     events: Vec<Event>,
     /// Which schedule is running. No Ship is ever told this.
     mode: TurnMode,
+    letters: Vec<Relayed>,
 }
 \end{lstlisting}
 
@@ -1100,26 +1142,52 @@ A submission the \chart{} refuses is answered:
 AdmiraltyToShip::Rejected { round: Round, reason: Rejection }
 \end{lstlisting}
 
-\texttt{Rejection} is an enumeration. The \WG must complete it:
+\texttt{Rejection} is an enumeration. Here is the contractor implementation:
 
+\noindent
+\begin{minipage}{\linewidth}
 \begin{lstlisting}
-#[non_exhaustive]
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rejection {
-    WrongRound { open: Round }, StaleToken,
-    NotANeighbour, OutsideArchipelago, CellIsLand,
-    CellOccupied { by: ShipId }, AgainstTheWind,
-    NotAdjacentToIsland, NoBerth, IslandRefused, NotMoored,
-    OutOfRange, NotVisible,
-    NoSuchShip, AlreadyAllied, NoSuchProposal, NotAllied,
+    NotANeighbour,
+    OutsideArchipelago,
+    CellIsLand,
+    CellOccupied,
+    AgainstTheWind,
+    NotMoored,
+    OutOfRange,
+    NotVisible,
+    AlreadyAllied {
+        with: ShipId,
+    },
+    NotAllied,
     TargetHasSunk,
-    TooMuchMail,
+    NoBerth,
+    NoSuchProposal,
+    IslandRefused,
+    MailRefused,
+    RoundError,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MailRefused {
+    TooMuchCharacters,
+    TooMuchClues,
+    TooMuchMessages,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoundError {
+    WrongRound {
+        open: Round,
+    },
+    StaleToken,
 }
 \end{lstlisting}
+\end{minipage}
 
-\texttt{IslandRefused} covers both ways an \island{} can turn a \ship{} down: refusing it a berth
-when it plays \texttt{Moor}, and refusing to answer when it plays \texttt{AskClue}. One variant
-for one idea.
+\texttt{IslandRefused} only covers an \island{} refusing a \ship{} a berth when it plays
+\texttt{Moor}.
 
 A machine-matchable reason for \texttt{Rejection} is far more useful than a sentence to read.
 \ship{} and \admiralty{} are written by different authors and this could prevent errors. 
@@ -1143,42 +1211,66 @@ A misbehaving \ship{} may be silenced, a bad behaviour of it must never stop the
 \section{Logging}
 \label{proto:logging}
 
-Every component logs the messages it sends and receives, through \texttt{log} or \texttt{tracing}
-(\url{https://docs.rs/log/latest/log/}, \url{https://docs.rs/tracing/latest/tracing/}). The \WG{}
-standardises the format and the event targets, so that logs from different groups can be read
-side by side.
+Logs help diagnose a run. Components write structured JSON events so their fields can be searched.
 
-The \admiralty{} also records the seed, the parameters, the turn mode, and every accepted
-submission with its round number. This record plus the seed reproduces the game exactly (see the
-\MD{} on determinism), making it replayable and disagreements settleable.
+\subsection{Levels}
 
-Relayed messages are logged too: their contents may be lies, but their existence and timing can
-be established afterwards.
+All components use the same meaning for each level:
 
-\newpage
-\section{What the \WG{} must settle}
-\label{proto:todo}
+\begin{center}
+\begin{tabular}{|l|p{0.78\textwidth}|}
+ \hline
+ \textbf{Level} & \textbf{Use} \\
+ \hline\hline
+ \texttt{ERROR} & A fault in the component emitting the event. Correct execution should not
+ produce it. \\
+ \hline
+ \texttt{WARN} & A rejection, missed deadline, disconnection, or other problem that does not stop
+ the game. \\
+ \hline
+ \texttt{INFO} & Game events: rounds opening or closing, sinkings, alliances, declarations, and
+ the end of the game. \\
+ \hline
+ \texttt{DEBUG} & Protocol messages sent or received, and letters relayed by the \admiralty. \\
+ \hline
+ \texttt{TRACE} & Internal component details. \\
+ \hline
+\end{tabular}
+\end{center}
 
-This section lists the choices the \WG{} must make for the game's rules and messages:
+\subsection{Event fields and targets}
 
-\begin{enumerate}
-    \item \textbf{\texttt{ShipView} and \texttt{SpectatorView}:} Decide their representation,
-      the relationship between them, and the filtering rules that govern each view.
-    \item \textbf{The \island{} trait:} Decide which operations the trait exposes, how an island
-      reports its clue availability and waiting time, and how the possible \texttt{AskClue}
-      responses are represented.
-    \item \textbf{Channel capacity:} Decide the capacities and the \admiralty's response when a
-      \ship's inbound channel is full.
-\end{enumerate}
+Each event names its source: \texttt{admiralty}, \texttt{chart}, \texttt{cartographer}, or
+\texttt{ship::<id>} for ship identifiers 0 through 5. The optional \texttt{ship} field identifies
+the \ship{} involved.
 
-The best way to find holes in a protocol is trying to abuse it.
-The problems that are worth to find are almost between two features that were specified alone.
-% One piece of advice on how to run this. The productive way to find the holes in a protocol is to
-% try to abuse it. Take a message and ask what happens if it arrives twice, arrives late, arrives
-% before \texttt{Welcome}, or arrives from somebody who should not be able to send it. Draw the
-% states a \ship{} can be in --- sailing, moored, sunk --- and look for the transitions nobody has
-% named. The problems worth finding are almost never in a single message; they are in two features
-% that were each specified alone.
+Events include these fields when relevant:
+
+\begin{itemize}
+    \item \texttt{round}, \texttt{ship}, and \texttt{dir} (\texttt{send} or \texttt{recv}) identify
+    the round, ship, and message direction;
+    \item \texttt{kind} and \texttt{msg} give the message type and its contents;
+    \item \texttt{action}, \texttt{other\_ship}, \texttt{cell\_q}, \texttt{cell\_r},
+    \texttt{rejection}, \texttt{reason}, \texttt{island}, and \texttt{response} give searchable
+    details.
+\end{itemize}
+
+Fields that do not apply are omitted. A relayed letter records \texttt{from}, \texttt{to}, and
+\texttt{text}. Logs can contain private game information. The generation seed and turn mode must
+never be logged.
+
+\subsection{Round and game summaries}
+
+Events are grouped by round, including each \ship{}'s events. When a round closes, the
+\admiralty{} writes one wide event with the counts \texttt{accepted}, \texttt{rejected},
+\texttt{missed}, and \texttt{sunk}. This puts the round's activity in one record. At the end of
+the game, it writes a summary with the number of rounds and the same totals for the whole game.
+
+\subsection{Game record}
+
+Separately, the \admiralty{} provides a game record containing the generation seed, parameters,
+turn mode, and accepted submissions with their round numbers. It is used to replay the game (see
+the \MD{} on determinism) and must be available regardless of whether logging is enabled.
 
 \newpage
 \section{WG choices}
@@ -1214,4 +1306,184 @@ When a submission arrives the same instant it expires it is still valid and proc
 
 If it arrives immediately after it is discarded.
 
+Before every round the \admiralty{} drains each \ship's receiving channel, so a late submission is
+discarded and never read in the next round.
+
+\subsection{Channel capacity}
+\label{proto:channelcapacity}
+
+When a message is sent to a channel that is already full, it is discarded.
+\subsection{Islands}
+\label{proto:islands}
+
+\begin{lstlisting}
+/// Result of a Ship's `AskClue` action, as decided by the Island.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IslandResponse {
+    /// Returns the island's original clue or a valid weakening of it.
+    ///
+    /// A weakening must have the same kind as the original. Every cell
+    /// that satisfies the original must also satisfy the returned clue.
+    Respond(Clue),
+    /// The island refused to give the clue to the requesting ship due to the island's policies.
+    Refused,
+    /// The requesting ship has to wait at least n rounds before receiving a version of the clue.
+    Wait(u32),
+    /// The requesting ship has already received the full strength clue.
+    NothingMore,
+}
+
+/// How an Island answers to a moor request.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoorResponse {
+    /// The island approved the ship's mooring request.
+    Accepted,
+    /// The island rejects the request due to its policies.
+    Refused,
+    /// The island rejects the request due to full berth.
+    NoBerth,
+}
+
+/// Marker for the payload carried by [`OptionalServiceResponse::Accepted`].
+pub trait OptionalServiceData {}
+
+impl OptionalServiceData for BTreeMap<ShipId, Vec<Round>> {}
+impl OptionalServiceData for u32 {}
+
+/// How an Island answers a request for one of its optional services.
+///
+/// The payload type `T` depends on the service: hull
+/// points for repairs, a mooring history for `ask_history`.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OptionalServiceResponse<T: OptionalServiceData> {
+    /// The Island does not offer this service at all.
+    NotImplemented,
+    /// The Island provides the service, with the given payload.
+    Accepted(T),
+    /// The Island offers the service but declines this request,
+    /// according to its own policies.
+    Refused,
+}
+
+/// Answer of [`Island::repair_hull`]: the payload is the hull points granted.
+pub type RepairHullResponse = OptionalServiceResponse<u32>;
+
+/// Answer of [`Island::ask_history`]: the payload is the disclosed history.
+pub type HistoryResponse = OptionalServiceResponse<BTreeMap<ShipId, Vec<Round>>>;
+
+/// Data supplied by the Chart when constructing a concrete Island.
+#[derive(Debug, Clone, Copy)]
+pub struct IslandInit {
+    /// The Island's original true Clue, generated by the Chart.
+    pub clue: Clue,
+    /// Deterministic seed supplied by the Chart for the Island's PRNG.
+    pub seed: Seed,
+    /// Game configuration; the same configuration used to generate the world.
+    pub params: Params,
+}
+
+pub trait Island {
+    /// Creates an Island from data supplied by the Chart.
+    fn new(init: IslandInit) -> Self
+    where
+        Self: Sized;
+
+    /// After a successful mooring, the Chart automatically calls
+    /// [`Island::repair_hull`] and [`Island::ask_history`] for `ship`.
+    fn moor(&mut self, ship: ShipId);
+
+    /// Checks whether this Island would accept `ship` for mooring.
+    fn can_moor(&self, ship: ShipId) -> MoorResponse; // read-only method
+
+    /// Reports whether `ship` is currently registered as moored at this Island.
+    fn is_moored(&self, ship: ShipId) -> bool;
+
+    /// Releases the berth occupied by `ship`.
+    fn leave_berth(&mut self, ship: ShipId);
+
+    /// Handles a Clue request from `ship` according to the Island's policy.
+    fn ask_clue(&mut self, ship: ShipId) -> IslandResponse;
+
+    /// Returns the number of rounds `ship` must still wait under 
+    /// the Island's current clue-delivery policy.
+    ///
+    /// - `Some(n)` indicates that `n` additional rounds of waiting are required.
+    /// - `Some(0)` indicates that no further waiting is required under the current arrangement.
+    /// - `None` indicates that no waiting period is currently defined for the requesting Ship.
+    fn remaining_wait(&self, ship: ShipId) -> Option<u32>;
+
+    /// Indicates whether the Island has a Clue improvement left for `ship`.
+    ///
+    /// This must be `false` once the Ship has received this Island's original, full-strength Clue.
+    /// Receiving only a weakened Clue does not, by itself, exhaust the Island's offer to that Ship.
+    fn has_more_to_offer(&self, ship: ShipId) -> bool;
+
+    /// Notifies the Island that the Chart has advanced to `round`.
+    /// The Chart owns the global round number.
+    fn round_advance(&mut self, round: Round);
+
+    /// Offers this Island's optional hull-repair service to `ship`.
+    ///
+    /// The Chart calls this method while applying an accepted `Moor` action,
+    /// right after [`Island::moor`] registered `ship`. It is never called for a
+    /// Ship whose mooring was refused.
+    fn repair_hull(&mut self, ship: ShipId) -> RepairHullResponse;
+
+    /// Returns the mooring history this Island chooses to disclose to `requester`.
+    ///
+    /// The Chart calls this method while applying an accepted `Moor` action by
+    /// `requester`, after [`Island::moor`]. It is never called for a Ship whose
+    /// mooring was refused.
+    fn ask_history(&mut self, requester: ShipId) -> HistoryResponse;
+}
+\end{lstlisting}
+
+\subsection{ShipView \& SpectatorView}
+\label{proto:views}
+
+This subsection will describe part of view's contractor material.
+
+At the start of each round every ship receives a \texttt{ShipView} that should contain whatever a ship needs to compute its round and to take decisions.
+In the upcoming code, \texttt{ShipInfo} stands for \texttt{dyn KeyedSource<Key = ShipId, Value = Option<T>>} and is used to store the ships' positions both in \texttt{ShipView} and \texttt{SpectatorView}, and also in \texttt{SpectatorView} to store the ships' views.
+\texttt{KeyedSource} won't be covered here since there is a documentation for it in views' common code directory, but essentially is a trait that enables to abstract on the structure implementation in which data are stored ensuring that every team can use their preferred deterministic data structure.
+It lets you index by \texttt{ShipId} and \texttt{IslandId} and it can be used in different part of the project to store structured data about ships or islands.
+Chart, ships and cartographer are just some examples of where it could become useful.
+
+\noindent
+\begin{minipage}{\linewidth}
+\begin{lstlisting}
+#[derive(Debug)]
+pub struct SpectatorView {
+    pub ship_position: Box<ShipInfo<Cell>>,
+    pub ship_views: Box<ShipInfo<ShipView>>,
+    pub events: Vec<Report>,
+}
+
+#[derive(Debug)]
+pub struct ShipView {
+    pub ship_position: Box<ShipInfo<Cell>>,
+    /// Updated operational state of the ship after the round.
+    pub ship_status: ShipStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShipStatus {
+    /// An afloat ship sending actions is considered.
+    Afloat {
+        position: Cell,
+        hull: u32,
+        moored: bool,
+        ally: Option<ShipId>,
+        owned_clues: BTreeSet<Clue>,
+    },
+    /// A sunk ship sending actions is not considered.
+    Sunk {
+        sunk_round: Round,
+        full_strength_clues_at_sinking: usize,
+    },
+}
+\end{lstlisting}
+\end{minipage}
 \end{document}
